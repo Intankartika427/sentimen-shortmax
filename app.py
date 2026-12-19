@@ -1,7 +1,10 @@
 import io
 import os
 import re
+import threading
+import time
 from collections import Counter
+from html import escape as esc
 
 import matplotlib
 
@@ -23,8 +26,14 @@ BATCH_SIZE = 32        # jumlah ulasan yang diproses sekaligus
 MAX_ROWS = 1000        # batas baris untuk batch (server gratis hanya CPU)
 PREVIEW_ROWS = 100     # baris yang ditampilkan di tabel pratinjau
 
-WARNA = {"positif": "#2e7d32", "negatif": "#c62828"}
+WARNA = {"positif": "#16a34a", "negatif": "#dc2626"}
 CMAP = {"positif": "Greens", "negatif": "Reds"}
+
+CONTOH = [
+    ("😊 Contoh positif", "aplikasinya bagus banget, ceritanya seru dan tidak membosankan"),
+    ("😠 Contoh negatif", "iklannya kebanyakan, sering error, bikin kesal banget"),
+    ("🤔 Contoh campuran", "ceritanya bagus tapi iklannya terlalu banyak"),
+]
 KOLOM_TEKS_UMUM = ["content", "text", "teks", "ulasan", "review", "komentar",
                    "comment", "isi", "kalimat"]
 
@@ -49,14 +58,44 @@ def clean_text(t) -> str:
 
 
 # Model
-@st.cache_resource(show_spinner="Memuat model...")
-def load_model():
-    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+@st.cache_resource
+def get_state():
+    """Wadah yang bertahan antar-rerun (variabel global biasa akan ter-reset tiap rerun)."""
+    return {"lock": threading.Lock(), "flag": threading.Lock(),
+            "model": None, "detik": None, "error": None, "thread": None}
 
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
-    model = AutoModelForSequenceClassification.from_pretrained(MODEL_PATH)
-    model.eval()
-    return tokenizer, model
+
+def muat_model(state):
+    """Memuat tokenizer + model sekali saja. Aman dipanggil dari beberapa thread."""
+    with state["lock"]:
+        if state["model"] is None:
+            t0 = time.time()
+            from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+            tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
+            model = AutoModelForSequenceClassification.from_pretrained(MODEL_PATH)
+            model.eval()
+            state["model"] = (tokenizer, model)
+            state["detik"] = time.time() - t0
+            state["error"] = None
+        return state["model"]
+
+
+def _pemanasan(state):
+    try:
+        muat_model(state)
+        predict_batch(["tes pemanasan"], state=state)   # inisialisasi internal torch
+    except Exception as e:
+        state["error"] = str(e)
+
+
+def mulai_pemanasan():
+    """Mulai memuat model di latar belakang begitu halaman dibuka (sekali per proses)."""
+    state = get_state()
+    with state["flag"]:
+        if state["thread"] is None:
+            state["thread"] = threading.Thread(target=_pemanasan, args=(state,), daemon=True)
+            state["thread"].start()
 
 
 def get_labels(model):
@@ -68,24 +107,29 @@ def urut_labels(labels):
     return sorted(labels, key=lambda l: (l != "positif", l))
 
 
-def predict_batch(texts, progress=None):
+def predict_batch(texts, progress=None, state=None):
     """texts: list teks yang SUDAH dibersihkan. Mengembalikan (probabilitas [n x kelas], daftar label)."""
     import torch
 
-    tokenizer, model = load_model()
+    tokenizer, model = muat_model(state or get_state())
     labels = get_labels(model)
     n = len(texts)
-    hasil = []
+    # urutkan menurut panjang teks agar padding per batch minimal (lebih cepat), lalu kembalikan urutannya
+    urutan = np.argsort([len(t) for t in texts], kind="stable")
+    potongan = []
     for i in range(0, n, BATCH_SIZE):
-        chunk = texts[i:i + BATCH_SIZE]
-        enc = tokenizer(chunk, return_tensors="pt", truncation=True,
+        idx = urutan[i:i + BATCH_SIZE]
+        enc = tokenizer([texts[j] for j in idx], return_tensors="pt", truncation=True,
                         max_length=MAX_LEN, padding=True)
-        with torch.no_grad():
+        with torch.inference_mode():
             logits = model(**enc).logits
-        hasil.append(torch.softmax(logits, dim=-1).numpy())
+        potongan.append(torch.softmax(logits, dim=-1).numpy())
         if progress:
             progress(min(i + BATCH_SIZE, n) / n)
-    return np.vstack(hasil), labels
+    terurut = np.vstack(potongan)
+    probs = np.empty_like(terurut)
+    probs[urutan] = terurut
+    return probs, labels
 
 
 def jalankan_model(texts, progress=None):
@@ -94,6 +138,13 @@ def jalankan_model(texts, progress=None):
     except Exception as e:  # model tidak ditemukan, memori habis, dll.
         st.error(f"Gagal memuat atau menjalankan model: {e}")
         st.stop()
+
+
+@st.cache_data(show_spinner=False, max_entries=256)
+def prediksi_tunggal(bersih):
+    """Teks yang sama tidak dihitung ulang (demo berulang jadi instan)."""
+    probs, labels = predict_batch([bersih])
+    return probs[0].tolist(), labels
 
 
 # Batch: baca file, validasi, susun hasil
@@ -187,28 +238,98 @@ def make_excel_bytes(df):
     return buf.getvalue()
 
 
+# Gaya tampilan (CSS)
+CSS = """
+<style>
+.block-container {padding-top: 1.4rem; max-width: 1200px;}
+#MainMenu, footer {visibility: hidden;}
+.hero {background: linear-gradient(135deg,#4f46e5 0%,#7c3aed 55%,#db2777 100%); color:#fff;
+  padding:28px 32px; border-radius:20px; margin-bottom:18px; box-shadow:0 10px 30px rgba(79,70,229,.28);}
+.hero-title {font-size:2rem; font-weight:800; line-height:1.2; margin-bottom:6px; color:#fff;}
+.hero-sub {font-size:1.02rem; margin-bottom:14px; color:rgba(255,255,255,.92);}
+.badge {display:inline-block; background:rgba(255,255,255,.18); border:1px solid rgba(255,255,255,.38);
+  color:#fff; padding:4px 12px; border-radius:999px; font-size:.8rem; margin:0 6px 4px 0;}
+.result {border-radius:18px; padding:22px 24px; color:#fff; margin:6px 0 10px; box-shadow:0 8px 22px rgba(0,0,0,.14);}
+.result.pos {background:linear-gradient(135deg,#16a34a,#22c55e);}
+.result.neg {background:linear-gradient(135deg,#dc2626,#f97316);}
+.result.net {background:linear-gradient(135deg,#475569,#64748b);}
+.result .lab {font-size:.8rem; opacity:.92; letter-spacing:.1em; text-transform:uppercase;}
+.result .val {font-size:2.3rem; font-weight:800; line-height:1.15; margin:2px 0;}
+.result .conf {font-size:1.02rem; opacity:.97;}
+.prob-row {margin:8px 0 16px;}
+.prob-head {display:flex; justify-content:space-between; font-weight:700; margin-bottom:5px;}
+.prob-track {background:rgba(128,128,128,.25); height:16px; border-radius:999px; overflow:hidden;}
+.prob-fill {height:100%; border-radius:999px;}
+.kpi {background:rgba(128,128,128,.09); border:1px solid rgba(128,128,128,.22); border-radius:14px; padding:14px 16px;}
+.kpi .t {font-size:.82rem; opacity:.75;}
+.kpi .v {font-size:1.75rem; font-weight:800; line-height:1.25;}
+.kpi .s {font-size:.82rem; opacity:.72;}
+.stTabs [data-baseweb="tab"] {font-size:1.02rem; font-weight:600; padding:10px 18px;}
+button[data-testid="stBaseButton-primary"], .stButton > button[kind="primary"] {
+  background:linear-gradient(135deg,#4f46e5,#7c3aed); border:none; color:#fff; font-weight:700;
+  border-radius:12px; padding:.55rem 1.4rem;}
+button[data-testid="stBaseButton-primary"]:hover {filter:brightness(1.08);}
+.stButton > button, .stDownloadButton > button {border-radius:12px;}
+</style>
+"""
+
+
+def warna(label):
+    return WARNA.get(label, "#64748b")
+
+
+def kpi(judul, nilai, sub, aksen):
+    return (f'<div class="kpi" style="border-left:6px solid {aksen}"><div class="t">{esc(judul)}</div>'
+            f'<div class="v">{esc(nilai)}</div><div class="s">{esc(sub)}</div></div>')
+
+
+def prob_bar(label, p):
+    lebar = f"{min(max(p, 0.0), 1.0) * 100:.1f}%"
+    return (f'<div class="prob-row"><div class="prob-head"><span>{esc(label.capitalize())}</span>'
+            f'<span>{p:.1%}</span></div><div class="prob-track">'
+            f'<div class="prob-fill" style="width:{lebar};background:{warna(label)}"></div></div></div>')
+
+
+def hasil_card(label, conf):
+    kelas, ikon = {"positif": ("pos", "😊"), "negatif": ("neg", "😠")}.get(label, ("net", "🙂"))
+    return (f'<div class="result {kelas}"><div class="lab">Hasil prediksi</div>'
+            f'<div class="val">{ikon} {esc(label.upper())}</div>'
+            f'<div class="conf">Tingkat keyakinan model: <b>{conf:.1%}</b></div></div>')
+
+
 # Visualisasi
 def fig_pie(counts):
-    fig, ax = plt.subplots(figsize=(4.5, 3.6))
+    fig, ax = plt.subplots(figsize=(4.6, 3.8), facecolor="white")
     nonzero = counts[counts > 0]
-    ax.pie(nonzero.values, labels=[l.capitalize() for l in nonzero.index],
-           colors=[WARNA.get(l, "#607d8b") for l in nonzero.index],
-           autopct="%1.1f%%", startangle=90, textprops={"fontsize": 10})
-    ax.set_title("Proporsi sentimen")
+    wedges, _, _ = ax.pie(
+        nonzero.values, colors=[warna(l) for l in nonzero.index], autopct="%1.1f%%",
+        startangle=90, pctdistance=0.78,
+        wedgeprops=dict(width=0.45, edgecolor="white", linewidth=2),
+        textprops={"fontsize": 10, "color": "white", "fontweight": "bold"})
+    ax.text(0, 0, f"{int(counts.sum())}\nulasan", ha="center", va="center",
+            fontsize=13, fontweight="bold", color="#334155")
+    ax.legend(wedges, [l.capitalize() for l in nonzero.index], loc="lower center",
+              bbox_to_anchor=(0.5, -0.08), ncol=len(nonzero), frameon=False)
+    ax.set_title("Proporsi sentimen", fontsize=12, fontweight="bold", color="#334155")
     ax.axis("equal")
+    fig.tight_layout()
     return fig
 
 
 def fig_bar(counts):
-    fig, ax = plt.subplots(figsize=(4.5, 3.6))
+    fig, ax = plt.subplots(figsize=(4.6, 3.8), facecolor="white")
     bars = ax.bar([l.capitalize() for l in counts.index], counts.values,
-                  color=[WARNA.get(l, "#607d8b") for l in counts.index])
+                  color=[warna(l) for l in counts.index], width=0.55)
     for b, v in zip(bars, counts.values):
         ax.text(b.get_x() + b.get_width() / 2, b.get_height(), str(int(v)),
-                ha="center", va="bottom", fontsize=10)
-    ax.set_title("Jumlah ulasan per sentimen")
-    ax.set_ylabel("Jumlah")
+                ha="center", va="bottom", fontsize=11, fontweight="bold", color="#334155")
+    ax.set_title("Jumlah ulasan per sentimen", fontsize=12, fontweight="bold", color="#334155")
+    ax.set_ylabel("Jumlah ulasan", color="#475569")
+    ax.set_ylim(0, max(float(counts.max()) * 1.18, 1))
     ax.spines[["top", "right"]].set_visible(False)
+    ax.yaxis.grid(True, alpha=0.25)
+    ax.set_axisbelow(True)
+    fig.tight_layout()
     return fig
 
 
@@ -228,10 +349,11 @@ def fig_wordcloud(texts, label):
     wc = WordCloud(width=600, height=360, background_color="white",
                    colormap=CMAP.get(label, "viridis"), max_words=80
                    ).generate_from_frequencies(freq)
-    fig, ax = plt.subplots(figsize=(5, 3.2))
+    fig, ax = plt.subplots(figsize=(5, 3.2), facecolor="white")
     ax.imshow(wc, interpolation="bilinear")
     ax.axis("off")
-    ax.set_title(f"WordCloud ulasan {label}")
+    ax.set_title(f"Ulasan {label}", fontsize=12, fontweight="bold", color="#334155")
+    fig.tight_layout()
     return fig
 
 
@@ -240,108 +362,197 @@ def tampilkan_fig(fig):
     plt.close(fig)
 
 
-def render_dashboard(hasil, cleaned, labels):
+def fig_ke_png(fig):
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=160, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def buat_gambar_dashboard(hasil, cleaned, labels):
+    """Pie, bar, dan WordCloud dibuat SEKALI lalu disimpan sebagai PNG (halaman tidak perlu menggambar ulang)."""
+    urut = urut_labels(labels)
+    counts = hasil["prediksi_sentimen"].value_counts().reindex(urut, fill_value=0)
+    prediksi = hasil["prediksi_sentimen"].tolist()
+    wc = {}
+    for lab in urut:
+        teks_kelas = [t for t, p in zip(cleaned, prediksi) if p == lab]
+        fig = fig_wordcloud(teks_kelas, lab) if teks_kelas else None
+        wc[lab] = fig_ke_png(fig) if fig is not None else None
+    return {"pie": fig_ke_png(fig_pie(counts)), "bar": fig_ke_png(fig_bar(counts)), "wc": wc}
+
+
+def render_dashboard(hasil, cleaned, labels, gambar=None):
+    gambar = gambar or buat_gambar_dashboard(hasil, cleaned, labels)
     urut = urut_labels(labels)
     counts = hasil["prediksi_sentimen"].value_counts().reindex(urut, fill_value=0)
     total = int(counts.sum())
 
-    kolom = st.columns(len(urut) + 2)
-    kolom[0].metric("Total ulasan", total)
-    for k, lab in zip(kolom[1:-1], urut):
-        k.metric(lab.capitalize(), f"{int(counts[lab])} ({counts[lab] / total:.1%})")
-    kolom[-1].metric("Rata-rata keyakinan", f"{hasil['keyakinan_persen'].mean():.1f}%")
+    kartu = [kpi("Total ulasan", f"{total}", "berhasil dianalisis", "#4f46e5")]
+    for lab in urut:
+        kartu.append(kpi(lab.capitalize(), f"{int(counts[lab])}",
+                         f"{counts[lab] / total:.1%} dari total", warna(lab)))
+    kartu.append(kpi("Rata-rata keyakinan", f"{hasil['keyakinan_persen'].mean():.1f}%",
+                     "dari semua prediksi", "#f59e0b"))
+    for kolom, html_kartu in zip(st.columns(len(kartu)), kartu):
+        kolom.markdown(html_kartu, unsafe_allow_html=True)
+    st.write("")
 
     c1, c2 = st.columns(2)
-    with c1:
-        tampilkan_fig(fig_pie(counts))
-    with c2:
-        tampilkan_fig(fig_bar(counts))
+    with c1, st.container(border=True):
+        st.image(gambar["pie"], width="stretch")
+    with c2, st.container(border=True):
+        st.image(gambar["bar"], width="stretch")
 
-    st.markdown("**WordCloud kata yang paling sering muncul**")
-    prediksi = hasil["prediksi_sentimen"].tolist()
-    kolom_wc = st.columns(len(urut))
-    for k, lab in zip(kolom_wc, urut):
-        with k:
-            teks_kelas = [t for t, p in zip(cleaned, prediksi) if p == lab]
-            fig = fig_wordcloud(teks_kelas, lab) if teks_kelas else None
-            if fig is None:
+    st.markdown("#### ☁️ WordCloud kata yang paling sering muncul")
+    for kolom, lab in zip(st.columns(len(urut)), urut):
+        with kolom, st.container(border=True):
+            if gambar["wc"].get(lab) is None:
                 st.info(f"Tidak ada kata yang bisa ditampilkan untuk ulasan {lab}.")
             else:
-                tampilkan_fig(fig)
+                st.image(gambar["wc"][lab], width="stretch")
 
 
 # Tampilan
+def tampilkan_header():
+    st.markdown(CSS, unsafe_allow_html=True)
+    st.markdown(
+        '<div class="hero"><div class="hero-title">🎬 Analisis Sentimen Review ShortMax</div>'
+        '<div class="hero-sub">Deteksi sentimen positif atau negatif pada ulasan aplikasi Google Play, '
+        'ditenagai model Transformer IndoBERT.</div>'
+        '<span class="badge">🤖 IndoBERT</span><span class="badge">📱 Google Play</span>'
+        '<span class="badge">⚡ Prediksi tunggal &amp; batch</span>'
+        '<span class="badge">📊 Dashboard otomatis</span></div>',
+        unsafe_allow_html=True)
+
+
+@st.fragment(run_every=3)
+def status_model():
+    state = get_state()
+    if state["model"] is not None:
+        st.success(f"✅ Model siap (dimuat dalam {state['detik']:.0f} detik)")
+    elif state["error"]:
+        st.error("Model gagal dimuat. Klik Prediksi untuk melihat detail error.")
+    else:
+        st.warning("⏳ Model sedang disiapkan di latar belakang. Anda bisa mulai mengetik; "
+                   "prediksi berjalan begitu model siap.")
+
+
+def tampilkan_sidebar():
+    with st.sidebar:
+        st.markdown("### ℹ️ Tentang aplikasi")
+        st.write("Aplikasi ini mengklasifikasikan ulasan berbahasa Indonesia menjadi **positif** atau "
+                 "**negatif**, lengkap dengan tingkat keyakinan model.")
+        st.markdown("**Model:** IndoBERT (`indobert-base-p1`) hasil fine-tuning.")
+        st.markdown("**Data latih:** review ShortMax di Google Play. Bintang 1 dianggap negatif, "
+                    "bintang 5 positif, dengan jumlah kedua kelas diseimbangkan.")
+        st.divider()
+        st.markdown("### 🧭 Cara pakai")
+        st.markdown("1. **Teks tunggal:** ketik atau tempel satu ulasan, lalu klik *Prediksi*.\n"
+                    "2. **Batch:** unggah file CSV atau Excel, pilih kolom teks, lalu klik *Jalankan prediksi*.\n"
+                    "3. Lihat dashboard, lalu unduh hasilnya.")
+        st.divider()
+        st.markdown("### ⚙️ Status model")
+        status_model()
+        st.caption("Proyek analisis sentimen · IndoBERT + Streamlit")
+
+
+def isi_contoh(teks):
+    st.session_state["teks_tunggal"] = teks
+
+
 def tab_single():
-    teks = st.text_area("Masukkan teks ulasan", height=150, key="teks_tunggal",
+    st.markdown("#### ✍️ Tulis atau tempel ulasan")
+    teks = st.text_area("Teks ulasan", height=140, key="teks_tunggal", label_visibility="collapsed",
                         placeholder="Contoh: aplikasinya bagus, filmnya seru banget")
-    if st.button("Prediksi", type="primary", key="btn_tunggal"):
+    for i, (kolom, (nama, isi)) in enumerate(zip(st.columns(len(CONTOH)), CONTOH)):
+        kolom.button(nama, on_click=isi_contoh, args=(isi,), key=f"contoh_{i}", width="stretch")
+
+    if st.button("🔍 Prediksi sentimen", type="primary", key="btn_tunggal"):
         bersih = clean_text(teks)
         if not bersih:
             st.warning("Silakan masukkan teks ulasan terlebih dahulu "
                        "(teks tidak boleh kosong atau hanya berisi emoji/simbol).")
             return
-        with st.spinner("Memprediksi..."):
-            probs, labels = jalankan_model([bersih])
-        p = probs[0]
+        t0 = time.time()
+        siap = get_state()["model"] is not None
+        with st.spinner("Memprediksi..." if siap else "Menyiapkan model, mohon tunggu sebentar..."):
+            try:
+                p, labels = prediksi_tunggal(bersih)
+            except Exception as e:
+                st.error(f"Gagal memuat atau menjalankan model: {e}")
+                st.stop()
+        detik = time.time() - t0
+        p = np.asarray(p)
         idx = int(p.argmax())
-        label = labels[idx]
 
-        if label == "positif":
-            st.success("Hasil prediksi: **POSITIF** 😊")
-        elif label == "negatif":
-            st.error("Hasil prediksi: **NEGATIF** 😠")
-        else:
-            st.info(f"Hasil prediksi: **{label.upper()}**")
-        st.metric("Tingkat keyakinan", f"{p[idx]:.1%}")
-
-        st.markdown("**Probabilitas tiap kelas**")
-        for lab in urut_labels(labels):
-            pr = float(p[labels.index(lab)])
-            st.write(f"{lab.capitalize()}: **{pr:.1%}**")
-            st.progress(min(max(pr, 0.0), 1.0))
+        c1, c2 = st.columns([1, 1.2])
+        with c1:
+            st.markdown(hasil_card(labels[idx], float(p[idx])), unsafe_allow_html=True)
+            st.caption(f"⏱ Waktu proses: {detik:.2f} detik")
+        with c2:
+            st.markdown("**Probabilitas tiap kelas**")
+            for lab in urut_labels(labels):
+                st.markdown(prob_bar(lab, float(p[labels.index(lab)])), unsafe_allow_html=True)
+        with st.expander("Lihat teks setelah preprocessing"):
+            st.text(bersih)
 
 
 def tab_batch():
-    st.write("Unggah file **CSV** atau **Excel (.xlsx)** berisi kumpulan ulasan untuk dianalisis sekaligus.")
-    up = st.file_uploader("Pilih file", type=["csv", "xlsx"], key="uploader")
-    if up is None:
-        st.info("Belum ada file. Kolom teks biasanya bernama `content`, `ulasan`, atau `review`.")
-        return
+    st.markdown("#### 📁 Analisis banyak ulasan sekaligus")
+    with st.container(border=True):
+        st.markdown("**1. Unggah file** CSV atau Excel (.xlsx) berisi kumpulan ulasan")
+        up = st.file_uploader("Pilih file", type=["csv", "xlsx"], key="uploader",
+                              label_visibility="collapsed")
+        if up is None:
+            st.info("Belum ada file. Kolom teks biasanya bernama `content`, `ulasan`, atau `review`.")
+            return
 
-    try:
-        df = read_upload(up)
-    except ValueError as e:
-        st.error(str(e))
-        return
+        try:
+            df = read_upload(up)
+        except ValueError as e:
+            st.error(str(e))
+            return
 
-    st.caption(f"File terbaca: {len(df)} baris, {df.shape[1]} kolom.")
-    daftar_kolom = list(df.columns)
-    tebakan = guess_text_column(df)
-    col = st.selectbox("Kolom yang berisi teks ulasan", daftar_kolom,
-                       index=daftar_kolom.index(tebakan))
-    with st.expander("Pratinjau data yang diunggah"):
-        st.dataframe(df.head(10), width="stretch")
+        st.caption(f"File terbaca: {len(df)} baris, {df.shape[1]} kolom.")
+        daftar_kolom = list(df.columns)
+        tebakan = guess_text_column(df)
+        st.markdown("**2. Pilih kolom** yang berisi teks ulasan")
+        col = st.selectbox("Kolom teks", daftar_kolom, index=daftar_kolom.index(tebakan),
+                           label_visibility="collapsed")
+        with st.expander("Pratinjau data yang diunggah"):
+            st.dataframe(df.head(10), width="stretch")
 
-    kunci = (up.name, up.size, col)
-    if st.button("Jalankan prediksi", type="primary", key="btn_batch"):
+        kunci = (up.name, up.size, col)
+        st.markdown("**3. Jalankan** prediksi")
+        jalan = st.button("🚀 Jalankan prediksi", type="primary", key="btn_batch")
+
+    if jalan:
         try:
             df_valid, cleaned, n_kosong, n_potong = prepare_texts(df, col)
         except ValueError as e:
             st.session_state.pop("batch", None)
             st.error(str(e))
             return
+        t0 = time.time()
         bar = st.progress(0.0, text="Memproses ulasan...")
         probs, labels = jalankan_model(
             cleaned, progress=lambda f: bar.progress(f, text=f"Memproses ulasan... {f:.0%}"))
-        bar.empty()
+        bar.progress(1.0, text="Menyusun hasil dan dashboard...")
+        hasil_baru = build_result(df_valid, probs, labels)
+        detik = time.time() - t0
         st.session_state["batch"] = {
             "kunci": kunci,
-            "hasil": build_result(df_valid, probs, labels),
+            "hasil": hasil_baru,
             "cleaned": cleaned,
             "labels": labels,
             "n_kosong": n_kosong,
             "n_potong": n_potong,
+            "detik": detik,
+            "gambar": buat_gambar_dashboard(hasil_baru, cleaned, labels),
+            "xlsx": make_excel_bytes(hasil_baru),
         }
+        bar.empty()
 
     data = st.session_state.get("batch")
     if not data or data["kunci"] != kunci:
@@ -353,7 +564,8 @@ def tab_batch():
     if data["n_potong"]:
         st.warning(f"Hanya {MAX_ROWS} ulasan pertama yang diproses; {data['n_potong']} baris sisanya diabaikan.")
 
-    st.subheader("Hasil prediksi")
+    st.markdown("### 📄 Hasil Prediksi")
+    st.caption(f"⏱ {len(hasil)} ulasan dianalisis dalam {data['detik']:.1f} detik")
     st.dataframe(hasil.head(PREVIEW_ROWS), width="stretch")
     if len(hasil) > PREVIEW_ROWS:
         st.caption(f"Menampilkan {PREVIEW_ROWS} dari {len(hasil)} baris. Unduh file untuk melihat semuanya.")
@@ -363,23 +575,25 @@ def tab_batch():
         ["Titik koma (;)  - langsung rapi di Excel Indonesia", "Koma (,)  - standar"])
     sep = ";" if pilihan.startswith("Titik koma") else ","
     d1, d2 = st.columns(2)
-    d1.download_button("Download Hasil (CSV)", make_csv_bytes(hasil, sep),
-                       file_name="hasil_sentimen.csv", mime="text/csv", key="dl_csv")
-    d2.download_button("Download Hasil (Excel)", make_excel_bytes(hasil),
+    d1.download_button("⬇️ Download Hasil (CSV)", make_csv_bytes(hasil, sep),
+                       file_name="hasil_sentimen.csv", mime="text/csv", key="dl_csv", width="stretch",
+                       on_click="ignore")
+    d2.download_button("⬇️ Download Hasil (Excel)", data["xlsx"],
                        file_name="hasil_sentimen.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                       key="dl_xlsx")
+                       key="dl_xlsx", width="stretch", on_click="ignore")
 
     st.divider()
-    st.subheader("Dashboard Visualisasi")
-    render_dashboard(hasil, data["cleaned"], data["labels"])
+    st.markdown("### 📊 Dashboard Visualisasi")
+    render_dashboard(hasil, data["cleaned"], data["labels"], data["gambar"])
 
 
 def main():
     st.set_page_config(page_title="Analisis Sentimen ShortMax", page_icon="🎬", layout="wide")
-    st.title("🎬 Analisis Sentimen Review ShortMax")
-    st.caption("Model: IndoBERT (fine-tuned) untuk review Google Play. Kelas: positif / negatif.")
-    tab1, tab2 = st.tabs(["Prediksi Teks Tunggal", "Prediksi Batch (CSV / Excel)"])
+    mulai_pemanasan()
+    tampilkan_header()
+    tampilkan_sidebar()
+    tab1, tab2 = st.tabs(["✍️ Prediksi Teks Tunggal", "📁 Prediksi Batch (CSV / Excel)"])
     with tab1:
         tab_single()
     with tab2:
