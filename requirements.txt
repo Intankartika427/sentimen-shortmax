@@ -2,3 +2,8 @@
 streamlit
 torch
 transformers
+pandas
+numpy
+matplotlib
+wordcloud
+openpyxl
